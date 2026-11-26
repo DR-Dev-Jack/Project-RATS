@@ -11,20 +11,83 @@ retry_session = retry(cache_session, retries = 5, backoff_factor = 0.2)
 openmeteo = openmeteo_requests.Client(session = retry_session)
 
 def analyse_height(file_adres):
-    height = []
+    height = [] # heigh using pressure and temperature
+    height_velocity = [0]
+    z_cord = [0] # heigh using accelerometer
+    z_v = 0 # velocity on z axis
+    x_cord = [0] # x coordinate using accelerometer
+    x_v = 0 # velocity on x axis
+    y_cord = [0] # y coordinate using accelerometer
+    y_v = 0 # velocity on y axis
+    pitch = 0
+    roll = 0
+    yaw = 0
+
     data = pd.read_csv(file_adres)
     temp = data['temperature'].to_numpy()
     press = data['air pressure'].to_numpy()
+    z_accel = data['az'].to_numpy()
+    x_accel = data['ax'].to_numpy()
+    y_accel = data['ay'].to_numpy()
+    ang_vel_accel_z = data['gz'].to_numpy()
+    ang_vel_accel_x = data['gx'].to_numpy()
+    ang_vel_accel_y = data['gy'].to_numpy()
     time = data['timestamp'].to_numpy()
-    for i in range(len(time)):
-        height.append(calc_height(temp[i]+273.15, press[i], press[0]))
-    
+
+    height.append(calc_height(temp[0]+273.15, press[0], press[0])) # because using len(time)-1 to compensate for i+1 height is missing one value, needed for velocity calculation and avoid error in plotting because of diffrent lenght arrays.
+    for i in range(len(time)-1):
+        delta_time = (time[i+1]-time[i])/1000
+
+        pitch += ang_vel_accel_y[i+1] * delta_time
+        roll +=ang_vel_accel_x[i+1] * delta_time
+        yaw += ang_vel_accel_z[i+1] * delta_time
+
+        #rotation matrixes: https://en.wikipedia.org/wiki/Rotation_matrix
+        roll_matrix = np.array([[1, 0, 0],
+                               [0, m.cos(roll), -m.sin(roll)], 
+                               [0, m.sin(roll), m.cos(roll)]])
+        pitch_matrix = np.array([[m.cos(pitch), 0, m.sin(pitch)], 
+                                [0, 1, 0], 
+                                [-m.sin(pitch), 0, m.cos(pitch)]])
+        yaw_matrix = np.array([[m.cos(yaw), -m.sin(yaw), 0], 
+                              [m.sin(yaw), m.cos(yaw), 0], 
+                              [0, 0, 1]])
+
+        relative_perspective = np.array([x_accel[i+1], y_accel[i+1], z_accel[i+1]])
+        gravity_reference = np.array([x_accel[0], y_accel[0], z_accel[0]])# no need to run everytime, fix in cleanup iteration
+
+        R = yaw_matrix @ pitch_matrix @ roll_matrix
+        absolute_perspective = R @ relative_perspective
+        end_result = absolute_perspective - gravity_reference
+
+        x_v += end_result[0] * delta_time
+        y_v += end_result[1] * delta_time
+        z_v += end_result[2] * delta_time
+
+        z_cord.append(z_cord[i] + z_v  * delta_time)
+        x_cord.append(x_cord[i] + x_v * delta_time)
+        y_cord.append(y_cord[i] + y_v * delta_time)
+
+        height.append(calc_height(temp[i+1]+273.15, press[i+1], press[0]))
+        height_velocity.append((height[i+1]-height[i])/delta_time)
+
     df = pd.DataFrame(dict(
             t=time/1000- time[0]/1000,  # Convert timestamp to seconds
             h=height,
         ))
 
-    return df
+    df2 = pd.DataFrame(dict(
+            x=x_cord,
+            y=y_cord,
+            z=z_cord,
+        ))
+
+    df3 = pd.DataFrame(dict(
+            t=time/1000- time[0]/1000,  # Convert timestamp to seconds
+            v=height_velocity,
+        ))
+
+    return df, df2, df3
 
 def get_live_data(url, params):
     try:
@@ -166,7 +229,7 @@ def calc_plot_values (mass, g, R, Ar, rcd, pcd, fuel, bt, delay, Ap, length, has
     df = pd.DataFrame(dict(
         y=ycalc,
         x=xcalc,
-        z=hcalc
+        z=hcalc,
     ))
 
     df2 = pd.DataFrame(dict(

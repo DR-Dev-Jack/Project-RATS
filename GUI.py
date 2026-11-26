@@ -187,63 +187,90 @@ with col2:
         st.write(f"Coordinates: {st.session_state.marker_location}")
         
 
-    with st.expander("graph colors"):
-        prediction_color = st.color_picker(
-            "Prediction color:", 
-            value="#FF0000", 
-            on_change="rerun",
-        )
-        trajectory_color = st.color_picker(
-            "Trajectory color:", 
-            value="#001FFF", 
-            on_change="rerun",
-            disabled=True,
-        )
+    with st.expander("graph settings"):
+        with st.container(horizontal=True):
+            st.write("Prediction:")
+            prediction_displayed = st.toggle(
+                    "show1",
+                    on_change="rerun",
+                    value=True,
+                )
+            prediction_color = st.color_picker(
+                "color:", 
+                value="#FF0000", 
+                on_change="rerun",
+            )
+        with st.container(horizontal=True):
+            st.write("Trajectory:")
+            trajectory_displayed = st.toggle(
+                    "show2",
+                    on_change="rerun",
+                    value=True,
+            )  
+            trajectory_color = st.color_picker(
+                "color:", 
+                value="#001FFF", 
+                on_change="rerun",
+                disabled=True,
+            )
 
 df, df2, df3 = calc_plot_values(rocket_weight, valversnelling, gasconstante, rocket_surface, rocket_drag_coefficient, parachute_drag_coefficient, fuel_weight, brandtijd, delaytime, parachute_surface, rocket_length, has_parachute, motor_curve_file, prediction_color, skip_lines, latitude, longitude)
 
-Tdf = analyse_height("TestData.csv")
+#Tdf, Tdf2, Tdf3 = analyse_height("TestData.csv")
+#Tdf, Tdf2, Tdf3 = analyse_height("test_loop.csv")
+Tdf, Tdf2, Tdf3 = analyse_height("DATA.csv")
 
-fig = px.line_3d(
-    df, x="x", 
-    y="y", 
-    z="z", 
-    title="Positie",
-    color_discrete_sequence=[prediction_color],
-)
-
+fig = go.Figure()
 fig2 = go.Figure()
+fig3 = go.Figure()
 
-fig2.add_trace(go.Scatter(
-    x=df2['t'],
-    y=df2['h'],
-    mode='lines',
-    name='Prediction',
-    line=dict(color=prediction_color)
-))
-fig2.add_trace(go.Scatter(
-    x=Tdf['t'],
-    y=Tdf['h'],
-    mode='lines',
-    name='Trajectory',
-    line=dict(color=trajectory_color)
-))
+if trajectory_displayed:
+    fig.add_trace(go.Scatter3d(
+        x=df['x'],
+        y=df['y'],
+        z=df['z'],
+        mode='lines',
+        name='Prediction',
+        line=dict(color=trajectory_color),
+    ))
+    fig2.add_trace(go.Scatter(
+        x=Tdf['t'],
+        y=Tdf['h'],
+        mode='lines',
+        name='Trajectory',
+        line=dict(color=trajectory_color)
+    ))
+    fig3.add_trace(go.Scatter(
+        x=Tdf3['t'],
+        y=Tdf3['v'],
+        mode='lines',
+        name='Trajectory',
+        line=dict(color=trajectory_color)
+    ))
 
-px.line(
-    df2, 
-    x="t", 
-    y="h", 
-    title="Hoogte",
-    color_discrete_sequence=[prediction_color],
-)
-
-fig3 = px.line(
-    df3, 
-    x="t", 
-    y="v",
-    title="Snelheid",
-    color_discrete_sequence=[prediction_color],
-)
+if prediction_displayed:
+    fig.add_trace(go.Scatter3d(
+        x=Tdf2['x'], # use more accurate pressure heigh: z=Tdf['h'] or accelerometer to level out inaccuracies: z=Tdf2['y']
+        y=Tdf2['y'], # z and y reversed, maybe sensor mounted upside down or something.
+        z=Tdf2['z'], # make sure to check before actual flight lol.
+        mode='lines',
+        name='Prediction',
+        line=dict(color=prediction_color),
+    ))
+    fig2.add_trace(go.Scatter(
+        x=df2['t'],
+        y=df2['h'],
+        mode='lines',
+        name='Prediction',
+        line=dict(color=prediction_color)
+    ))
+    fig3.add_trace(go.Scatter(
+        x=df3['t'],
+        y=df3['v'],
+        mode='lines',
+        name='Prediction',
+        line=dict(color=prediction_color)
+    ))
 
 with col1:
     st.write("## Simulation Output")
