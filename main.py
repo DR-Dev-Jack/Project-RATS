@@ -11,17 +11,22 @@ retry_session = retry(cache_session, retries = 5, backoff_factor = 0.2)
 openmeteo = openmeteo_requests.Client(session = retry_session)
 
 def analyse_height(file_adres):
+    avg_taken = False
+    j = 0
     height = [] # heigh using pressure and temperature
     height_velocity = [0]
     z_cord = [0] # heigh using accelerometer
-    z_v = 0 # velocity on z axis
+    z_v = [0] # velocity on z axis
     x_cord = [0] # x coordinate using accelerometer
-    x_v = 0 # velocity on x axis
+    x_v = [0] # velocity on x axis
     y_cord = [0] # y coordinate using accelerometer
-    y_v = 0 # velocity on y axis
+    y_v = [0] # velocity on y axis
     pitch = 0
     roll = 0
     yaw = 0
+    gyro_offset_z = 0
+    gyro_offset_x = 0
+    gyro_offset_y = 0
 
     data = pd.read_csv(file_adres)
     temp = data['temperature'].to_numpy()
@@ -34,13 +39,23 @@ def analyse_height(file_adres):
     ang_vel_accel_y = data['gy'].to_numpy()
     time = data['timestamp'].to_numpy()
 
+    while time[j] < time[0]+15000: # get rocket avrages from 15 seconds setup.
+        gyro_offset_z += ang_vel_accel_z[j]
+        gyro_offset_x += ang_vel_accel_x[j]
+        gyro_offset_y += ang_vel_accel_y[j]
+        j += 1
+    gyro_offset_z /= j
+    gyro_offset_x /= j
+    gyro_offset_y /= j
+
+    gravity_reference = np.array([x_accel[0], y_accel[0], z_accel[0]])
     height.append(calc_height(temp[0]+273.15, press[0], press[0])) # because using len(time)-1 to compensate for i+1 height is missing one value, needed for velocity calculation and avoid error in plotting because of diffrent lenght arrays.
     for i in range(len(time)-1):
         delta_time = (time[i+1]-time[i])/1000
 
-        pitch += ang_vel_accel_y[i+1] * delta_time
-        roll +=ang_vel_accel_x[i+1] * delta_time
-        yaw += ang_vel_accel_z[i+1] * delta_time
+        pitch += (ang_vel_accel_y[i+1] - gyro_offset_y) * delta_time
+        roll += (ang_vel_accel_x[i+1] - gyro_offset_x) * delta_time
+        yaw += (ang_vel_accel_z[i+1] - gyro_offset_z) * delta_time
 
         #rotation matrixes: https://en.wikipedia.org/wiki/Rotation_matrix
         roll_matrix = np.array([[1, 0, 0],
@@ -54,22 +69,26 @@ def analyse_height(file_adres):
                               [0, 0, 1]])
 
         relative_perspective = np.array([x_accel[i+1], y_accel[i+1], z_accel[i+1]])
-        gravity_reference = np.array([x_accel[0], y_accel[0], z_accel[0]])# no need to run everytime, fix in cleanup iteration
 
         R = yaw_matrix @ pitch_matrix @ roll_matrix
         absolute_perspective = R @ relative_perspective
         end_result = absolute_perspective - gravity_reference
 
-        x_v += end_result[0] * delta_time
-        y_v += end_result[1] * delta_time
-        z_v += end_result[2] * delta_time
-
-        z_cord.append(z_cord[i] + z_v  * delta_time)
-        x_cord.append(x_cord[i] + x_v * delta_time)
-        y_cord.append(y_cord[i] + y_v * delta_time)
+        x_v.append(x_v[-1] + end_result[0] * delta_time)
+        y_v.append(y_v[-1] + end_result[1] * delta_time)
+        z_v.append(z_v[-1] + end_result[2] * delta_time)
 
         height.append(calc_height(temp[i+1]+273.15, press[i+1], press[0]))
-        height_velocity.append((height[i+1]-height[i])/delta_time)
+    smooth_height = pd.Series(height).rolling(window=10, min_periods=1, center=True).mean().to_numpy()
+    height_velocity = np.gradient(smooth_height, time/1000)
+    x_v_avg = np.mean(x_v)
+    y_v_avg = np.mean(y_v)
+    z_v_avg = np.mean(z_v)
+
+    for i in range(len(time)-1): 
+        z_cord.append(z_cord[i] + (z_v[i]-z_v_avg)  * (time[i+1] - time[i])/1000)
+        x_cord.append(x_cord[i] + (x_v[i]-x_v_avg) * (time[i+1] - time[i])/1000)
+        y_cord.append(y_cord[i] + (y_v[i]-y_v_avg) * (time[i+1] - time[i])/1000)
 
     df = pd.DataFrame(dict(
             t=time/1000- time[0]/1000,  # Convert timestamp to seconds
@@ -107,7 +126,7 @@ def get_live_data(url, params):
         return temprature_in_kelvin, current_wind_speed_10m, pressure_in_pascal, current_wind_direction_10m
     except Exception as e:
         print("Using default values due to error fetching live data:", e)
-        return 288, 5, 10.23, 90  # Return default values in case of error
+        return 288, 5, 102300, 90  # Return default values in case of error
 
 def read_motor_curve_file(adress, skip):
     data = pd.read_csv(adress, skiprows=skip)
@@ -143,13 +162,15 @@ def calc_speed(fsd, rP, Fext, mass, goniometrie):
 
 def calc_pitch(rocket_pitch, angular_velocity, wind_speed, rocket_speed, wind_direction, axis, p, A, cd, mass, lenght, dt=0.01):
     d = lenght /2
-    target_angle = m.atan2(rocket_speed, wind_speed)
-    angle_error = rocket_pitch - target_angle
     k = calc_k(p, A, cd)
+
     if axis == "x":
         wind_speed *= m.sin(m.radians(wind_direction))
     elif axis == "y":
         wind_speed *= m.cos(m.radians(wind_direction))
+
+    target_angle = m.atan2(rocket_speed, wind_speed)
+    angle_error = rocket_pitch - target_angle
     
     Fwind = wind_speed**2 * k * angle_error #special!!!
     I = 1/12*mass*lenght**2 # traagsheidsmoment
