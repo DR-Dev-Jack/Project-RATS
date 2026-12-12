@@ -27,6 +27,12 @@ def analyse_height(file_adres):
     gyro_offset_z = 0
     gyro_offset_x = 0
     gyro_offset_y = 0
+    accel_ref_x = 0
+    accel_ref_y = 0
+    accel_ref_z = 0
+
+
+    R = np.eye(3)  # Initialize rotation matrix as identity
 
     data = pd.read_csv(file_adres)
     temp = data['temperature'].to_numpy()
@@ -43,19 +49,24 @@ def analyse_height(file_adres):
         gyro_offset_z += ang_vel_accel_z[j]
         gyro_offset_x += ang_vel_accel_x[j]
         gyro_offset_y += ang_vel_accel_y[j]
+
+        accel_ref_x += x_accel[j]
+        accel_ref_y += y_accel[j]
+        accel_ref_z += z_accel[j]
+
         j += 1
     gyro_offset_z /= j
     gyro_offset_x /= j
     gyro_offset_y /= j
 
-    gravity_reference = np.array([x_accel[0], y_accel[0], z_accel[0]])
+    gravity_reference = np.array([accel_ref_x / j, accel_ref_y / j, accel_ref_z / j])
     height.append(calc_height(temp[0]+273.15, press[0], press[0])) # because using len(time)-1 to compensate for i+1 height is missing one value, needed for velocity calculation and avoid error in plotting because of diffrent lenght arrays.
-    for i in range(len(time)-1):
-        delta_time = (time[i+1]-time[i])/1000
+    for i in range(len(time)-len(time[:j])-1):
+        delta_time = (time[j+i+1]-time[j+i])/1000
 
-        pitch += (ang_vel_accel_y[i+1] - gyro_offset_y) * delta_time
-        roll += (ang_vel_accel_x[i+1] - gyro_offset_x) * delta_time
-        yaw += (ang_vel_accel_z[i+1] - gyro_offset_z) * delta_time
+        pitch = (ang_vel_accel_y[j+i+1] - gyro_offset_y) * delta_time # = used to be += togheter with R being yaw_matrix @ pitch_matrix @ roll_matrix
+        roll = (ang_vel_accel_x[j+i+1] - gyro_offset_x) * delta_time
+        yaw = (ang_vel_accel_z[j+i+1] - gyro_offset_z) * delta_time
 
         #rotation matrixes: https://en.wikipedia.org/wiki/Rotation_matrix
         roll_matrix = np.array([[1, 0, 0],
@@ -68,9 +79,9 @@ def analyse_height(file_adres):
                               [m.sin(yaw), m.cos(yaw), 0], 
                               [0, 0, 1]])
 
-        relative_perspective = np.array([x_accel[i+1], y_accel[i+1], z_accel[i+1]])
-
-        R = yaw_matrix @ pitch_matrix @ roll_matrix
+        relative_perspective = np.array([x_accel[j+i+1], y_accel[j+i+1], z_accel[j+i+1]])
+        dR = yaw_matrix @ pitch_matrix @ roll_matrix
+        R = R @ dR
         absolute_perspective = R @ relative_perspective
         end_result = absolute_perspective - gravity_reference
 
@@ -78,17 +89,18 @@ def analyse_height(file_adres):
         y_v.append(y_v[-1] + end_result[1] * delta_time)
         z_v.append(z_v[-1] + end_result[2] * delta_time)
 
-        height.append(calc_height(temp[i+1]+273.15, press[i+1], press[0]))
+        x_cord.append(x_cord[-1] + x_v[-1] * delta_time)
+        y_cord.append(y_cord[-1] + y_v[-1] * delta_time)
+        z_cord.append(z_cord[-1] + z_v[-1] * delta_time)
+
+        height.append(calc_height(temp[j+i+1]+273.15, press[j+i+1], press[0]))
+
+    min_len = min(len(time), len(height))
+    time = time[:min_len]
+    height = height[:min_len]
+
     smooth_height = pd.Series(height).rolling(window=10, min_periods=1, center=True).mean().to_numpy()
     height_velocity = np.gradient(smooth_height, time/1000)
-    x_v_avg = np.mean(x_v)
-    y_v_avg = np.mean(y_v)
-    z_v_avg = np.mean(z_v)
-
-    for i in range(len(time)-1): 
-        z_cord.append(z_cord[i] + (z_v[i]-z_v_avg)  * (time[i+1] - time[i])/1000)
-        x_cord.append(x_cord[i] + (x_v[i]-x_v_avg) * (time[i+1] - time[i])/1000)
-        y_cord.append(y_cord[i] + (y_v[i]-y_v_avg) * (time[i+1] - time[i])/1000)
 
     df = pd.DataFrame(dict(
             t=time/1000- time[0]/1000,  # Convert timestamp to seconds
