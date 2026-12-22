@@ -5,6 +5,7 @@ import requests_cache
 from retry_requests import retry
 import math as m
 import plotly.express as px
+from geopy.distance import geodesic
 
 cache_session = requests_cache.CachedSession('.cache', expire_after = 900)
 retry_session = retry(cache_session, retries = 5, backoff_factor = 0.2)
@@ -30,6 +31,8 @@ def analyse_height(file_adres):
     accel_ref_x = 0
     accel_ref_y = 0
     accel_ref_z = 0
+    point_b = None
+    old_point_b_index = 0
 
 
     R = np.eye(3)  # Initialize rotation matrix as identity
@@ -43,6 +46,8 @@ def analyse_height(file_adres):
     ang_vel_accel_z = data['gz'].to_numpy()
     ang_vel_accel_x = data['gx'].to_numpy()
     ang_vel_accel_y = data['gy'].to_numpy()
+    lat = data['latitude'].to_numpy()
+    lon = data['longitude'].to_numpy()
     time = data['timestamp'].to_numpy()
 
     while time[j] < time[0]+15000: # get rocket avrages from 15 seconds setup.
@@ -61,12 +66,12 @@ def analyse_height(file_adres):
 
     gravity_reference = np.array([accel_ref_x / j, accel_ref_y / j, accel_ref_z / j])
     height.append(calc_height(temp[0]+273.15, press[0], press[0])) # because using len(time)-1 to compensate for i+1 height is missing one value, needed for velocity calculation and avoid error in plotting because of diffrent lenght arrays.
-    for i in range(len(time)-len(time[:j])-1):
-        delta_time = (time[j+i+1]-time[j+i])/1000
+    for i in range(len(time)-len(time[:j])-1): # loop to handle each data point
+        delta_time = (time[j+i+1]-time[j+i])/1000 # convert time to seconds
 
-        pitch = (ang_vel_accel_y[j+i+1] - gyro_offset_y) * delta_time # = used to be += togheter with R being yaw_matrix @ pitch_matrix @ roll_matrix
-        roll = (ang_vel_accel_x[j+i+1] - gyro_offset_x) * delta_time
-        yaw = (ang_vel_accel_z[j+i+1] - gyro_offset_z) * delta_time
+        pitch = (ang_vel_accel_y[j+i+1] - gyro_offset_y) * delta_time #add acceleration
+        roll = (ang_vel_accel_x[j+i+1] - gyro_offset_x) * delta_time #, detracting ofset
+        yaw = (ang_vel_accel_z[j+i+1] - gyro_offset_z) * delta_time #and multiply by time
 
         #rotation matrixes: https://en.wikipedia.org/wiki/Rotation_matrix
         roll_matrix = np.array([[1, 0, 0],
@@ -79,11 +84,12 @@ def analyse_height(file_adres):
                               [m.sin(yaw), m.cos(yaw), 0], 
                               [0, 0, 1]])
 
+        # open matrix with frame of refrence of the rocket
         relative_perspective = np.array([x_accel[j+i+1], y_accel[j+i+1], z_accel[j+i+1]])
-        dR = yaw_matrix @ pitch_matrix @ roll_matrix
-        R = R @ dR
-        absolute_perspective = R @ relative_perspective
-        end_result = absolute_perspective - gravity_reference
+        dR = yaw_matrix @ pitch_matrix @ roll_matrix # calculate the rotation matrix for this time step
+        R = R @ dR # update global rotation matrix
+        absolute_perspective = R @ relative_perspective # transform the relative perspective to the absolute frame
+        end_result = absolute_perspective - gravity_reference # subtract the gravity reference
 
         x_v.append(x_v[-1] + end_result[0] * delta_time)
         y_v.append(y_v[-1] + end_result[1] * delta_time)
@@ -94,6 +100,46 @@ def analyse_height(file_adres):
         z_cord.append(z_cord[-1] + z_v[-1] * delta_time)
 
         height.append(calc_height(temp[j+i+1]+273.15, press[j+i+1], press[0]))
+
+        # |---------------------------------------------------------------------------|
+        # | This code might not work because x and y aren't aligned with lat and lon! |
+        # |---------------------------------------------------------------------------|
+
+        if lat[j+i+1] != 0 and lon[j+i+1] != 0 and (lat[j+i+1] != lat[j+i] or lon[j+i+1] != lon[j+i]): # look if location changed
+            if point_b is None: # if this is the first point, make this b
+                point_b = (lat[j+i+1], lon[j+i+1]) # lat than lon
+                old_point_b_index = len(x_cord) - 1 # save where point_b happened in x_cord
+            else:
+                point_a = (point_b[0], point_b[1])
+                point_b = (lat[j+i+1], lon[j+i+1])
+
+                gps_x = geodesic(point_a, (point_a[0], point_b[1])).meters # get distamce
+                if point_b[1] < point_a[1]: # distance is absolute
+                    gps_x = -gps_x # so make it negative if point_b is west of point_a
+
+                gps_y = geodesic(point_a, (point_b[0], point_a[1])).meters
+                if point_b[0] < point_a[0]: # distance is absolute
+                    gps_y = -gps_y # so make it negative if point_b is south of point_a
+
+                imu_x = x_cord[-1] - x_cord[old_point_b_index]
+                imu_y = y_cord[-1] - y_cord[old_point_b_index]
+
+                error_x = imu_x - gps_x # calculate how wrong i was
+                error_y = imu_y - gps_y
+
+                num_points = len(x_cord) - old_point_b_index
+                ramp = np.linspace(0, 1, num_points) # complicated math to make the distance correct acording to the GPS, but keep all IMU detail relative correct.
+
+                # Subtract the drift ramp and save it back into x_cord and y_cord
+                x_cord[old_point_b_index : len(x_cord)] = np.array(x_cord[old_point_b_index : len(x_cord)]) - (ramp * error_x)
+                y_cord[old_point_b_index : len(x_cord)] = np.array(y_cord[old_point_b_index : len(x_cord)]) - (ramp * error_y)
+                old_point_b_index = len(x_cord) - 1
+
+                # change speed to gps speed, otherwise drift will still add up.
+                dt_gps = (time[j+i+1] - old_gps_time) / 1000.0
+                x_v[-1] = gps_x / dt_gps
+                y_v[-1] = gps_y / dt_gps
+                old_gps_time = time[j+i+1]
 
     min_len = min(len(time), len(height))
     time = time[:min_len]
@@ -108,10 +154,17 @@ def analyse_height(file_adres):
         ))
 
     df2 = pd.DataFrame(dict(
-            x=x_cord,
-            y=y_cord,
-            z=z_cord,
-        ))
+                x=x_cord,
+                y=y_cord,
+                z=z_cord,
+            ))
+    
+    # df2 = pd.DataFrame(dict(
+    #     x=lat,
+    #     y=lon,
+    #     z=height,
+    # ))
+
 
     df3 = pd.DataFrame(dict(
             t=time/1000- time[0]/1000,  # Convert timestamp to seconds
